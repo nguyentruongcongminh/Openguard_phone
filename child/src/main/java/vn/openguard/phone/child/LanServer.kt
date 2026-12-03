@@ -793,7 +793,7 @@ class LanServer(context: Context) {
          *  de khong bao gio lech voi APK da cai — loi 0.3.15: hang so cu
          *  dung yen o "0.3.14" khien app phu huynh hien sai phien ban agent
          *  du may be da cai ban 0.3.15 (Minh bao 2026-11-26). */
-        const val AGENT_VERSION_FALLBACK = "0.3.21"
+        const val AGENT_VERSION_FALLBACK = "0.3.22"
 
         /** Phien ban agent that theo goi dang cai tren may (PackageInfo). */
         fun agentVersion(context: Context): String = try {

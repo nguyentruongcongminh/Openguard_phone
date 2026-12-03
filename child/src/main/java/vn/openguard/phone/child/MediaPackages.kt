@@ -27,5 +27,17 @@ object MediaPackages {
         "com.spotify.music"                        // Spotify
     )
 
+    private val BACKGROUND_AUDIO = setOf(
+        "com.spotify.music",
+        "com.google.android.apps.youtube.music",
+        "com.google.android.youtube",
+        "org.videolan.vlc",
+        "com.mxtech.videoplayer.ad",
+        "com.mxtech.videoplayer.pro"
+    )
+
     fun isKnownMediaApp(pkg: String): Boolean = pkg in KNOWN
+
+    /** Chi giu tinh gio tat man hinh cho app ho tro phat am thanh nen that (khong giu TikTok/Netflix...). */
+    fun supportsScreenOffAudio(pkg: String): Boolean = pkg in BACKGROUND_AUDIO
 }

@@ -108,17 +108,21 @@ object GameClassify {
 
     private val GAME_ACTIVITY_MARKERS = listOf(
         "com.unity3d.player.",
+        "com.unity3d.",
         "UnityPlayerActivity",
         "UnityPlayerGameActivity",
         "com.epicgames.ue4.",
         "com.epicgames.unreal.",
         "org.cocos2dx.",
+        "Cocos2dx",
         "com.cocos.",
         "org.godotengine.",
         "com.google.androidgamesdk.",
         "org.libsdl.app.",
+        "SDLActivity",
         "com.yoyogames.",
         "com.dynamo.android.",
-        "com.badlogic.gdx."
+        "com.badlogic.gdx.",
+        "com.ansca.corona."
     )
 }

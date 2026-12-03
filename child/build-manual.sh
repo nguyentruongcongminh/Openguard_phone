@@ -19,8 +19,8 @@ mkdir -p build/manual/res-compiled build/manual/gen build/manual/dex
 python3 - <<'PYEOF'
 src = open('src/main/AndroidManifest.xml', encoding='utf-8').read()
 src = src.replace('<manifest ',
-    '<manifest package="vn.openguard.phone.child" android:versionCode="24" '
-    'android:versionName="0.3.21" ', 1)
+    '<manifest package="vn.openguard.phone.child" android:versionCode="25" '
+    'android:versionName="0.3.22" ', 1)
 src = src.replace('xmlns:tools="http://schemas.android.com/tools">',
     'xmlns:tools="http://schemas.android.com/tools">\n'
     '    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />', 1)

@@ -24,7 +24,15 @@ object GamePackages {
     /** Package [pkg] tren may nay co phai game khong (co cache). */
     fun isGameApp(context: Context, pkg: String): Boolean {
         if (GameClassify.isExtraGamePackage(pkg)) return true
+        val liveClass = if (PresenceState.activeWindowPkg == pkg) PresenceState.activeWindowClass else null
+        if (!liveClass.isNullOrEmpty() &&
+            GameClassify.hasGameEngineSignature(emptyList(), listOf(liveClass))
+        ) {
+            synchronized(cache) { cache[pkg] = true }
+            return true
+        }
         synchronized(cache) { cache[pkg]?.let { return it } }
+        var activitiesReadOk = true
         val result = runCatching {
             val info: ApplicationInfo =
                 context.packageManager.getApplicationInfo(pkg, PackageManager.GET_META_DATA)
@@ -32,12 +40,20 @@ object GamePackages {
             val activityNames: List<String> = runCatching {
                 context.packageManager.getPackageInfo(pkg, PackageManager.GET_ACTIVITIES)
                     .activities?.mapNotNull { it.name }.orEmpty()
-            }.getOrDefault(emptyList())
+            }.getOrElse {
+                activitiesReadOk = false
+                emptyList()
+            }
+            val allActivities = if (!liveClass.isNullOrEmpty()) {
+                activityNames + liveClass
+            } else {
+                activityNames
+            }
             GameClassify.classifyFull(
                 category = info.category,
                 flags = info.flags,
                 metaKeys = metaKeys,
-                activityNames = activityNames,
+                activityNames = allActivities,
                 inExtraList = false
             )
         }.getOrElse {
@@ -45,7 +61,12 @@ object GamePackages {
             // cache false — lan goi sau phai co co hoi thu lai.
             return false
         }
-        synchronized(cache) { cache[pkg] = result }
+        // Chi cache false khi doc du ca ApplicationInfo lan danh sach Activity;
+        // neu getPackageInfo(GET_ACTIVITIES) loi (vd TransactionTooLargeException),
+        // khong khoa cung false de lan sau hoac liveClass co co hoi nhan dien.
+        if (result || activitiesReadOk) {
+            synchronized(cache) { cache[pkg] = result }
+        }
         return result
     }
 }

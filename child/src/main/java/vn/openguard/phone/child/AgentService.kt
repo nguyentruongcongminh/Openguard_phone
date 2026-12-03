@@ -9,6 +9,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -16,13 +18,14 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.view.Display
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 
 /**
  * Agent chay nen: thong bao thuong truc (minh bach) + vong tick 15 giay tren HandlerThread rieng
- * kem BroadcastReceiver bat tuc thi ACTION_SCREEN_OFF / ACTION_SCREEN_ON / ACTION_USER_PRESENT (0.3.21):
+ * kem BroadcastReceiver bat tuc thi ACTION_SCREEN_OFF / ACTION_SCREEN_ON / ACTION_USER_PRESENT (0.3.21 -> 0.3.22):
  * 1) UsageTracker cong don gio dung hom nay (tru thoi gian cuoc goi thuc; game dung voice chat
  *    MODE_IN_COMMUNICATION khong bi nham thanh cuoc goi).
  * 2) PolicyEngine.evaluate + finalDecision (manual lock / pause cua module 3) -> quyet dinh khoa/mo.
@@ -42,6 +45,9 @@ class AgentService : Service() {
     private var currentLocked = false
     private var currentReason: LockReason? = null
     private var lastRelockMs = 0L
+
+    @Volatile
+    private var lastScreenOffBroadcastMs = 0L
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -110,19 +116,25 @@ class AgentService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     /**
-     * Bat tuc thi su kien tat/mo man hinh va mo khoa (0.3.21):
+     * Bat tuc thi su kien tat/mo man hinh va mo khoa (0.3.21 -> 0.3.22):
      * - ACTION_SCREEN_OFF: chot gio ngay tai moc tat man hinh + luu app dang mo.
      * - ACTION_USER_PRESENT / ACTION_SCREEN_ON: danh thuc tick ngay khi mo khoa
      *   de phuc hoi va dem gio game full man hinh lap tuc (khong cho 15s / Doze).
+     * - Android 13+: phai dung RECEIVER_EXPORTED vi ACTION_USER_PRESENT do SystemUI
+     *   phat (RECEIVER_NOT_EXPORTED se chan mat su kien mo khoa).
      */
     private fun registerScreenReceiver() {
         if (screenReceiver != null) return
         val rx = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent?) {
                 when (intent?.action) {
-                    Intent.ACTION_SCREEN_OFF,
+                    Intent.ACTION_SCREEN_OFF -> {
+                        lastScreenOffBroadcastMs = System.currentTimeMillis()
+                        tickHandler?.post { tick() }
+                    }
                     Intent.ACTION_SCREEN_ON,
                     Intent.ACTION_USER_PRESENT -> {
+                        lastScreenOffBroadcastMs = 0L
                         tickHandler?.post { tick() }
                     }
                 }
@@ -134,7 +146,7 @@ class AgentService : Service() {
             addAction(Intent.ACTION_USER_PRESENT)
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(rx, filter, Context.RECEIVER_EXPORTED)
         } else {
             registerReceiver(rx, filter)
         }
@@ -172,6 +184,7 @@ class AgentService : Service() {
             val screenInteractive = isScreenInteractive()
             val keyguardLocked = isKeyguardLocked()
             val screenUsable = screenInteractive && !keyguardLocked
+            if (screenInteractive) lastScreenOffBroadcastMs = 0L
             val knownFg = tracker.currentForegroundPackage() ?: PresenceState.activeWindowPkg
             val inCall = isInCall(knownFg)
 
@@ -183,7 +196,10 @@ class AgentService : Service() {
                 lastTouchPkg = PresenceState.lastTouchPkg,
                 screenInteractive = screenInteractive,
                 keyguardLocked = keyguardLocked,
-                keepMediaWhenScreenOff = { p -> MediaPackages.isKnownMediaApp(p) && isMusicActive() }
+                screenOffHintMs = if (!screenInteractive) lastScreenOffBroadcastMs else 0L,
+                keepMediaWhenScreenOff = { p ->
+                    MediaPackages.supportsScreenOffAudio(p) && isMediaAudioActive()
+                }
             ) { fg -> isFullCountFor(fg, screenUsable) }
 
             val state = db.ensureDay(date)
@@ -252,9 +268,18 @@ class AgentService : Service() {
         return false
     }
 
+    /**
+     * Kiem tra man hinh thuc su dang bat va tuong tac (0.3.22):
+     * ket hop PowerManager.isInteractive + Display.state (tranh truong hop
+     * isInteractive=true khi display dang STATE_OFF/STATE_DOZE/STATE_DOZE_SUSPEND
+     * nhu cam bien tiem can, AOD hoac Dream).
+     */
     private fun isScreenInteractive(): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        return pm.isInteractive
+        if (!pm.isInteractive) return false
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return true
+        val state = dm.getDisplay(Display.DEFAULT_DISPLAY)?.state ?: return true
+        return state == Display.STATE_ON || state == Display.STATE_UNKNOWN
     }
 
     private fun isKeyguardLocked(): Boolean {
@@ -262,15 +287,28 @@ class AgentService : Service() {
         return km.isKeyguardLocked
     }
 
-    private fun isMusicActive(): Boolean = runCatching {
-        (getSystemService(Context.AUDIO_SERVICE) as AudioManager).isMusicActive
+    /**
+     * Kiem tra co player media dang phat am thanh that khong (0.3.22):
+     * ngoai isMusicActive (co the bi ket true boi AudioTrack cua game Unity/FMOD),
+     * kiem them activePlaybackConfigurations co luong USAGE_MEDIA/USAGE_UNKNOWN
+     * (loai bo luong thuan USAGE_GAME).
+     */
+    private fun isMediaAudioActive(): Boolean = runCatching {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (!am.isMusicActive) return@runCatching false
+        val configs = am.activePlaybackConfigurations
+        if (configs.isEmpty()) return@runCatching false
+        configs.any { cfg ->
+            val usage = cfg.audioAttributes.usage
+            usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_UNKNOWN
+        }
     }.getOrDefault(false)
 
     /**
      * Package [pkg] dang o foreground co thuoc nhom TINH TRON (bo qua tran idle 5p) khong:
      * - Media (YouTube, TikTok, Netflix, Spotify...):
      *   + Man hinh dang sang & mo khoa: tinh tron (ke ca tat tieng).
-     *   + Man hinh tat/khoa: chi tinh tron khi dang phat am thanh (nghe nhac tat man hinh).
+     *   + Man hinh tat/khoa: chi tinh tron cho app ho tro nghe nhac nen va dang phat am thanh media.
      * - Game (GamePackages):
      *   + Man hinh tat hoac dang khoa (screenUsable = false): KHONG tinh.
      *   + Man hinh sang va da mo khoa (screenUsable = true): tinh tron.
@@ -280,7 +318,7 @@ class AgentService : Service() {
      */
     private fun isFullCountFor(pkg: String, screenUsable: Boolean): Boolean {
         if (MediaPackages.isKnownMediaApp(pkg)) {
-            return if (screenUsable) true else isMusicActive()
+            return if (screenUsable) true else (MediaPackages.supportsScreenOffAudio(pkg) && isMediaAudioActive())
         }
         if (!GamePackages.isGameApp(this, pkg)) return false
         return screenUsable

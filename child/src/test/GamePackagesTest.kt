@@ -169,12 +169,13 @@ fun main() {
             "child/src/main/java/vn/openguard/phone/child/UsageTracker.kt"
         ).readText()
         check(
-            "UsageTracker phuc hoi da lop: Accessibility + UsageStats delta + lookback + probe (0.3.21)",
+            "UsageTracker phuc hoi da lop: Accessibility + UsageStats delta + lookback toi now + probe (0.3.22)",
             trackerSrc.contains("recoverIfBlind") &&
-                trackerSrc.contains("queryEvents(now - LOOKBACK_MS, last)") &&
+                trackerSrc.contains("queryEvents(now - LOOKBACK_MS, now)") &&
                 trackerSrc.contains("INTERVAL_BEST") &&
                 trackerSrc.contains("KEYGUARD_HIDDEN") &&
                 trackerSrc.contains("SCREEN_NON_INTERACTIVE") &&
+                trackerSrc.contains("ACTIVITY_STOPPED") &&
                 trackerSrc.contains("queryAndAggregateUsageStats")
         )
         val presenceSrc = File(
@@ -203,11 +204,13 @@ fun main() {
             GameClassify.classifyFull(-1, 0, emptyList(), listOf("com.epicgames.ue4.GameActivity"), false)
         )
         check(
-            "engine Cocos/Godot/GameActivity/NativeActivity -> game (0.3.21)",
+            "engine Cocos/Godot/GameActivity/NativeActivity/SDL/Corona -> game (0.3.22)",
             GameClassify.classifyFull(-1, 0, emptyList(), listOf("org.cocos2dx.cpp.AppActivity"), false) &&
                 GameClassify.classifyFull(-1, 0, emptyList(), listOf("org.godotengine.godot.Godot"), false) &&
                 GameClassify.classifyFull(-1, 0, emptyList(), listOf("com.google.androidgamesdk.GameActivity"), false) &&
-                GameClassify.classifyFull(-1, 0, emptyList(), listOf("android.app.NativeActivity"), false)
+                GameClassify.classifyFull(-1, 0, emptyList(), listOf("android.app.NativeActivity"), false) &&
+                GameClassify.classifyFull(-1, 0, emptyList(), listOf("com.example.SDLActivity"), false) &&
+                GameClassify.classifyFull(-1, 0, emptyList(), listOf("com.ansca.corona.CoronaActivity"), false)
         )
         check(
             "app thuong khong co co/engine -> khong phai game (0.3.21)",
@@ -223,6 +226,35 @@ fun main() {
         check(
             "BlockActivity + MainActivity khong con text +60 phut cu (0.3.21)",
             !blockSrc.contains("+60 phút") && !mainSrc.contains("+60 phút")
+        )
+
+        // --- 0.3.22: sua loi dem lien tuc khi tat man hinh & game bi tran 5p ---
+        check(
+            "AgentService kiem Display.STATE_ON + RECEIVER_EXPORTED + activePlaybackConfigurations (0.3.22)",
+            agentSrc.contains("DisplayManager") &&
+                agentSrc.contains("Display.STATE_ON") &&
+                agentSrc.contains("Context.RECEIVER_EXPORTED") &&
+                agentSrc.contains("activePlaybackConfigurations") &&
+                agentSrc.contains("supportsScreenOffAudio")
+        )
+        check(
+            "UsageTracker luu KEY_SCREEN_USABLE + tu sua sai bang UsageStats delta + loc app nguoi dung (0.3.22)",
+            trackerSrc.contains("KEY_SCREEN_USABLE") &&
+                trackerSrc.contains("recoverOrCorrectFromStatsDelta") &&
+                trackerSrc.contains("isTrackableUserApp") &&
+                trackerSrc.contains("enforceScreenOff") &&
+                !trackerSrc.contains("maxOf(resumeTs, last)")
+        )
+        check(
+            "GamePackages khong cache false khi getPackageInfo loi + dung activeWindowClass (0.3.22)",
+            gpSrc.contains("activitiesReadOk") &&
+                gpSrc.contains("PresenceState.activeWindowClass")
+        )
+        val mediaSrc = File(found, "child/src/main/java/vn/openguard/phone/child/MediaPackages.kt").readText()
+        check(
+            "MediaPackages tach supportsScreenOffAudio (chi giu app nghe nhac nen) (0.3.22)",
+            mediaSrc.contains("fun supportsScreenOffAudio(") &&
+                mediaSrc.contains("BACKGROUND_AUDIO")
         )
     }
 

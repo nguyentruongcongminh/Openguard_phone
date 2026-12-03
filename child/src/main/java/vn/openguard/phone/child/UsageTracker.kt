@@ -33,11 +33,17 @@ class UsageTracker(context: Context) {
     private val appContext = context.applicationContext
     private val usm = appContext.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
     private val prefs = appContext.getSharedPreferences("ogphone_tracker", Context.MODE_PRIVATE)
-    private val ignoredPackages: Set<String> = buildIgnoredPackages()
-    private val ledger = SessionLedger(appContext.packageName, ignoredPackages)
+    private val homeLauncherPackages: Set<String> = buildHomeLauncherPackages()
+    private val transientOverlayPackages: Set<String> = buildTransientOverlayPackages()
+    private val ignoredPackages: Set<String> = transientOverlayPackages + homeLauncherPackages
+    private val ledger = SessionLedger(appContext.packageName, ignoredPackages, transientOverlayPackages)
+    private val launchableCache = mutableMapOf<String, Boolean>()
     private var lastFedTouchMs = 0L
     private var lastRecoveryAttemptMs = 0L
     private var suspendedLoadedFromPrefs = false
+    private var screenStateInitialized = false
+    private var streamScreenInteractive = true
+    private var streamKeyguardLocked = false
     private var lastSource = "UsageEvents"
 
     /** Tap khoa su kien trong cua so overlap 2s gan nhat de khu trung lap. */
@@ -61,6 +67,7 @@ class UsageTracker(context: Context) {
         lastTouchPkg: String? = null,
         screenInteractive: Boolean = true,
         keyguardLocked: Boolean = false,
+        screenOffHintMs: Long = 0L,
         keepMediaWhenScreenOff: (String) -> Boolean = { false },
         fullCountFor: (String) -> Boolean = { false }
     ) {
@@ -72,13 +79,31 @@ class UsageTracker(context: Context) {
             val saved = prefs.getString(KEY_SUSPENDED_PKG, null)
             if (saved != null) ledger.setSuspendedPackage(saved)
         }
+        if (!screenStateInitialized) {
+            screenStateInitialized = true
+            val savedUsable = if (prefs.contains(KEY_SCREEN_USABLE)) {
+                prefs.getBoolean(KEY_SCREEN_USABLE, screenUsable)
+            } else {
+                screenUsable
+            }
+            ledger.setScreenUsable(savedUsable)
+            streamScreenInteractive = if (savedUsable) true else screenInteractive
+            streamKeyguardLocked = if (savedUsable) false else keyguardLocked
+        }
 
         val last = prefs.getLong(KEY_LAST_TS, 0L)
         if (last <= 0L || last > now) {
             // Lan chay dau (hoac dong ho bi chinh lui): bat dau dem tu bay gio,
             // dong thoi tan dung Accessibility neu da thay cua so foreground.
-            prefs.edit().putLong(KEY_LAST_TS, now).remove(KEY_SUSPENDED_PKG).apply()
+            prefs.edit()
+                .putLong(KEY_LAST_TS, now)
+                .putBoolean(KEY_SCREEN_USABLE, screenUsable)
+                .remove(KEY_SUSPENDED_PKG)
+                .apply()
             ledger.reset()
+            ledger.setScreenUsable(screenUsable)
+            streamScreenInteractive = screenInteractive
+            streamKeyguardLocked = keyguardLocked
             recentEventKeys.clear()
             if (screenUsable) {
                 reconcileAccessibility(db, date, now, inCall)
@@ -92,7 +117,6 @@ class UsageTracker(context: Context) {
         //    do UsageStatsHandler commit tre, co khu trung lap chinh xac.
         val queryStart = maxOf(0L, last - EVENT_OVERLAP_MS)
         val nextKeys = mutableSetOf<String>()
-        var keyguardActiveInStream = keyguardLocked
         var sawInteractiveEvent = false
         var sawScreenOffEvent = false
 
@@ -112,50 +136,70 @@ class UsageTracker(context: Context) {
                 when (ev.eventType) {
                     UsageEvents.Event.ACTIVITY_RESUMED -> {
                         if (pkg.isEmpty()) continue
+                        if (isIgnorableEventPackage(pkg)) continue
                         for ((p, sec) in ledger.onResumed(pkg, ts, cls)) {
                             if (sec > 0) db.addUsage(evDate, p, sec)
                         }
-                        if (pkg != appContext.packageName) lastSource = "UsageEvents"
+                        if (ledger.isScreenUsable() && pkg != appContext.packageName && pkg !in homeLauncherPackages) {
+                            lastSource = "UsageEvents"
+                        }
                     }
                     UsageEvents.Event.ACTIVITY_PAUSED -> {
                         if (pkg.isEmpty()) continue
+                        if (isIgnorableEventPackage(pkg)) continue
                         val sec = ledger.onPaused(pkg, ts, inCall, cls)
                         if (sec > 0) db.addUsage(evDate, pkg, sec)
                     }
+                    UsageEvents.Event.ACTIVITY_STOPPED -> {
+                        if (pkg.isEmpty()) continue
+                        if (isIgnorableEventPackage(pkg)) continue
+                        val sec = ledger.onStopped(pkg, ts, inCall, cls)
+                        if (sec > 0) db.addUsage(evDate, pkg, sec)
+                    }
                     UsageEvents.Event.USER_INTERACTION -> {
+                        if (pkg.isNotEmpty() && isIgnorableEventPackage(pkg)) continue
+                        if (!ledger.isScreenUsable()) continue
                         for ((p, sec) in ledger.onInteraction(ts)) {
                             if (sec > 0) db.addUsage(evDate, p, sec)
                         }
                     }
                     UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
+                        streamScreenInteractive = false
                         sawScreenOffEvent = true
-                        val curFg = ledger.currentForegroundPackage()
-                        val keepMedia = if (curFg != null && keepMediaWhenScreenOff(curFg)) curFg else null
+                        val fgForOff = ledger.recentForegroundBeforeScreenOff(ts)
+                        val keepMedia = if (fgForOff != null && keepMediaWhenScreenOff(fgForOff)) fgForOff else null
                         for ((p, sec) in ledger.onScreenOff(ts, inCall, keepMedia)) {
                             if (sec > 0) db.addUsage(evDate, p, sec)
                         }
                     }
                     UsageEvents.Event.KEYGUARD_SHOWN -> {
-                        keyguardActiveInStream = true
+                        streamKeyguardLocked = true
                         sawScreenOffEvent = true
-                        val curFg = ledger.currentForegroundPackage()
-                        val keepMedia = if (curFg != null && keepMediaWhenScreenOff(curFg)) curFg else null
+                        val fgForOff = ledger.recentForegroundBeforeScreenOff(ts)
+                        val keepMedia = if (fgForOff != null && keepMediaWhenScreenOff(fgForOff)) fgForOff else null
                         for ((p, sec) in ledger.onScreenOff(ts, inCall, keepMedia)) {
                             if (sec > 0) db.addUsage(evDate, p, sec)
                         }
                     }
                     UsageEvents.Event.KEYGUARD_HIDDEN -> {
-                        keyguardActiveInStream = false
-                        val woken = ledger.onScreenUnlocked(ts)
-                        if (woken != null) {
-                            lastSource = "Khôi phục mở khóa"
-                            PresenceState.diagLastRecovery = "mở khóa (KEYGUARD_HIDDEN) -> $woken"
+                        streamKeyguardLocked = false
+                        // Chi mo khoa ledger khi man hinh dang o trang thai interactive
+                        // (tranh KEYGUARD_HIDDEN lac luc man hinh tat mo lai phien va tinh gio oan).
+                        if (streamScreenInteractive) {
+                            val woken = ledger.onScreenUnlocked(ts)
+                            if (woken != null) {
+                                lastSource = "Khôi phục mở khóa"
+                                PresenceState.diagLastRecovery = "mở khóa (KEYGUARD_HIDDEN) -> $woken"
+                            }
                         }
                     }
                     UsageEvents.Event.SCREEN_INTERACTIVE -> {
+                        streamScreenInteractive = true
                         sawInteractiveEvent = true
-                        // May khong dat khoa man hinh (Swipe=None): SCREEN_INTERACTIVE chinh la mo khoa.
-                        if (!keyguardActiveInStream && !keyguardLocked) {
+                        // May khong dat khoa man hinh (Swipe=None): chi tu mo khi man hinh
+                        // hien tai THUC SU dang sang & khong khoa (tranh thong bao danh thuc
+                        // man hinh vai giay luc dang tat lam dem gio oan).
+                        if (!streamKeyguardLocked && screenUsable) {
                             val woken = ledger.onScreenUnlocked(ts)
                             if (woken != null) {
                                 lastSource = "Khôi phục bật màn hình"
@@ -176,13 +220,21 @@ class UsageTracker(context: Context) {
         // 2) Dong bo trang thai man hinh hien tai voi ledger (bat ca truong hop
         //    broadcast ACTION_SCREEN_OFF / ACTION_USER_PRESENT den truoc khi
         //    UsageEvents kip commit su kien SCREEN_NON_INTERACTIVE / KEYGUARD_HIDDEN).
-        if (!screenUsable && ledger.isScreenUsable()) {
-            val curFg = ledger.currentForegroundPackage()
-            val keepMedia = if (curFg != null && keepMediaWhenScreenOff(curFg)) curFg else null
-            for ((p, sec) in ledger.onScreenOff(now, inCall, keepMedia)) {
-                if (sec > 0) db.addUsage(date, p, sec)
+        if (!screenUsable) {
+            val closeTs = if (screenOffHintMs in 1L..now) screenOffHintMs else now
+            val fgForOff = ledger.recentForegroundBeforeScreenOff(closeTs)
+            val keepMedia = if (fgForOff != null && keepMediaWhenScreenOff(fgForOff)) fgForOff else null
+            if (ledger.isScreenUsable()) {
+                for ((p, sec) in ledger.onScreenOff(closeTs, inCall, keepMedia)) {
+                    if (sec > 0) db.addUsage(date, p, sec)
+                }
+            } else {
+                // Dam bao tuyet doi khong con phien khong-media nao sot trong openSessions khi man hinh tat.
+                ledger.enforceScreenOff(keepMedia)
             }
-        } else if (screenUsable && (!ledger.isScreenUsable() || (sawInteractiveEvent && ledger.currentForegroundPackage() == null && ledger.suspendedPackage() != null))) {
+        } else if (!ledger.isScreenUsable() ||
+            (sawInteractiveEvent && ledger.currentForegroundPackage() == null && ledger.suspendedPackage() != null)
+        ) {
             val woken = ledger.onScreenUnlocked(now)
             if (woken != null) {
                 lastSource = "Khôi phục mở khóa"
@@ -207,14 +259,14 @@ class UsageTracker(context: Context) {
             reconcileAccessibility(db, date, now, inCall)
         }
 
-        // 5) Phuc hoi khi VAN mu (chi chay khi man hinh dang dung, khong lang phi
-        //    cooldown luc tat man hinh): delta UsageStats + lookback 24h + probe.
+        // 5) Phuc hoi & tu sua sai bang UsageStats delta + lookback 24h + probe
+        //    (chi chay khi man hinh dang dung, khong lang phi cooldown luc tat man hinh).
         val currentStats = if (screenUsable) readStatsSnapshot(now) else emptyMap()
-        if (screenUsable && ledger.currentForegroundPackage() == null) {
-            recoverFromStatsDelta(now, currentStats)
+        if (screenUsable) {
+            recoverOrCorrectFromStatsDelta(db, date, now, inCall, currentStats)
         }
         if (screenUsable && ledger.currentForegroundPackage() == null) {
-            recoverIfBlind(now, last, lastTouchMs, lastTouchPkg, screenInteractive)
+            recoverIfBlind(now, lastTouchMs, lastTouchPkg, screenInteractive)
         }
         if (screenUsable && currentStats.isNotEmpty()) {
             prevStats = currentStats
@@ -224,15 +276,19 @@ class UsageTracker(context: Context) {
         }
 
         // 6) Hach toan tick: tinh gio cho phien dang mo (khong cong luc tat/khoa
-        //    man hinh tru khi media dang phat am thanh).
+        //    man hinh tru khi media ho tro phat nen dang phat am thanh that).
         val fg = ledger.currentForegroundPackage()
         val fullCountPkg = if (fg != null && fullCountFor(fg)) fg else null
         for ((pkg, sec) in ledger.onTick(now, inCall, fullCountPkg, screenUsable)) {
             db.addUsage(date, pkg, sec)
         }
 
-        // 7) Luu moc quet va app bi tam dung do tat man hinh xuong SharedPreferences.
-        val editor = prefs.edit().putLong(KEY_LAST_TS, now)
+        // 7) Luu moc quet, trang thai man hinh va app bi tam dung xuong SharedPreferences.
+        streamScreenInteractive = screenInteractive
+        streamKeyguardLocked = keyguardLocked
+        val editor = prefs.edit()
+            .putLong(KEY_LAST_TS, now)
+            .putBoolean(KEY_SCREEN_USABLE, screenUsable)
         val suspended = ledger.suspendedPackage()
         if (suspended != null) {
             editor.putString(KEY_SUSPENDED_PKG, suspended)
@@ -252,12 +308,11 @@ class UsageTracker(context: Context) {
     fun currentForegroundPackage(): String? = ledger.currentForegroundPackage()
 
     /**
-     * Doi chieu cua so foreground tu BlockAccessibilityService (0.3.21):
+     * Doi chieu cua so foreground tu BlockAccessibilityService (0.3.21 -> 0.3.22):
      * - Neu Accessibility dang thay chinh app agent (MainActivity/BlockActivity)
      *   moi hon lan resume cuoi -> dong phien game suy luan de khong dem thua.
-     * - Neu Accessibility thay app/game that ma moc cua so >= lan pause cuoi cua
-     *   chinh app do -> phuc hoi ngay hoac chuyen sang app do neu ledger dang mu
-     *   hoac lac hau.
+     * - Chi nhan package ung dung nguoi dung that (co launcher icon / game / media),
+     *   TUYET DOI khong de lop phu sinh trac hoc / he thong ghi de game khi vua mo khoa.
      */
     private fun reconcileAccessibility(
         db: UsageDb,
@@ -279,12 +334,17 @@ class UsageTracker(context: Context) {
             }
             return
         }
-        if (winPkg in ignoredPackages) return
+        if (!isTrackableUserApp(winPkg)) return
 
         val lastPause = ledger.lastPauseTsFor(winPkg)
         val isNewerThanPause = winTs >= lastPause
+        val lastOtherPkg = ledger.lastNonOverlayResumePkg()
+        val noOtherAppResumedAfterWin = lastOtherPkg == null ||
+            lastOtherPkg == winPkg ||
+            winTs > ledger.lastNonOverlayResumeTsMs()
+
         if (curFg == null) {
-            if (isNewerThanPause) {
+            if (isNewerThanPause || (noOtherAppResumedAfterWin && now - winTs <= ACCESSIBILITY_FRESH_WINDOW_MS)) {
                 ledger.restoreSession(winPkg, winTs, now, maxOf(winTs, now), inferred = true)
                 lastSource = "Accessibility"
                 PresenceState.diagLastRecovery = "Accessibility -> $winPkg"
@@ -299,52 +359,92 @@ class UsageTracker(context: Context) {
     }
 
     /**
-     * Luoi an toan tu chinh he dieu hanh (0.3.21): so sanh delta totalTimeInForeground
-     * va totalTimeVisible (API 29+) giua 2 tick lien tiep. Neu Android OS xac nhan mot
-     * app/game vua tich luy thoi gian hien thi trong tick nay ma ledger dang mu ->
-     * phuc hoi ngay app do (khong dem trung vi chi chay khi ledger mu).
+     * Luoi an toan tu chinh he dieu hanh (0.3.21 -> nang cap tu sua sai 0.3.22):
+     * so sanh delta totalTimeInForeground va totalTimeVisible (API 29+) giua 2 tick.
+     * - Khi ledger dang mu (curFg == null): phuc hoi app co delta lon nhat.
+     * - Khi ledger dang bam nham mot app thuong / phien suy luan (khong tang thoi gian
+     *   foreground nao trong tick nay) nhung mot game/app nguoi dung khac tang >= 5s
+     *   trong UsageStats -> tu chuyen ngay ve game/app do de khong bi ket "app tran 5p".
      */
-    private fun recoverFromStatsDelta(now: Long, current: Map<String, StatSnap>) {
+    private fun recoverOrCorrectFromStatsDelta(
+        db: UsageDb,
+        date: String,
+        now: Long,
+        inCall: Boolean,
+        current: Map<String, StatSnap>
+    ) {
         if (prevStats.isEmpty() || current.isEmpty()) return
-        var bestPkg: String? = null
-        var bestGainMs = 0L
+
+        var bestRealPkg: String? = null
+        var bestRealGainMs = 0L
+        var bestVisibleHintPkg: String? = null
+        var bestVisibleHintTs = 0L
+
         for ((pkg, snap) in current) {
-            if (pkg == appContext.packageName || pkg in ignoredPackages) continue
-            val prev = prevStats[pkg]
-            val fgGain = if (prev != null) snap.totalFgMs - prev.totalFgMs else 0L
-            val visGain = if (prev != null) snap.totalVisibleMs - prev.totalVisibleMs else 0L
+            if (!isTrackableUserApp(pkg)) continue
+            val prev = prevStats[pkg] ?: continue
+            val fgGain = snap.totalFgMs - prev.totalFgMs
+            val visGain = snap.totalVisibleMs - prev.totalVisibleMs
             val gain = maxOf(fgGain, visGain)
-            val usedAdvanced = prev != null &&
-                (snap.lastUsedMs > prev.lastUsedMs || snap.lastVisibleMs > prev.lastVisibleMs)
-            val effectiveGain = if (gain > 0L) gain else if (usedAdvanced) 1_000L else 0L
-            if (effectiveGain > bestGainMs) {
-                bestGainMs = effectiveGain
-                bestPkg = pkg
+            if (gain >= 1_000L && gain > bestRealGainMs) {
+                bestRealGainMs = gain
+                bestRealPkg = pkg
+            }
+            if (snap.lastVisibleMs > prev.lastVisibleMs && snap.lastVisibleMs > bestVisibleHintTs) {
+                bestVisibleHintTs = snap.lastVisibleMs
+                bestVisibleHintPkg = pkg
             }
         }
-        val winner = bestPkg ?: return
-        val startMs = now - minOf(bestGainMs, MAX_DELTA_BACKFILL_MS)
-        ledger.restoreSession(winner, startMs, startMs, now, inferred = true)
+
+        val curFg = ledger.currentForegroundPackage()
+        if (curFg == null) {
+            val winner = bestRealPkg ?: bestVisibleHintPkg ?: return
+            val backfillMs = if (bestRealPkg != null) minOf(bestRealGainMs, MAX_DELTA_BACKFILL_MS) else 0L
+            val startMs = now - backfillMs
+            ledger.restoreSession(winner, startMs, startMs, now, inferred = true)
+            lastSource = "UsageStats delta"
+            PresenceState.diagLastRecovery = "UsageStats delta (+${backfillMs / 1000}s) -> $winner"
+            return
+        }
+
+        // Tu sua sai: neu curFg hien tai KHONG tang chut nao trong UsageStats nhung
+        // mot app/game that khac vua tang >= 5s foreground/visible -> chuyen ngay.
+        val winner = bestRealPkg ?: return
+        if (winner == curFg || bestRealGainMs < STATS_OVERRIDE_MIN_GAIN_MS) return
+        val curSnap = current[curFg]
+        val curPrev = prevStats[curFg]
+        val curGain = if (curSnap != null && curPrev != null) {
+            maxOf(curSnap.totalFgMs - curPrev.totalFgMs, curSnap.totalVisibleMs - curPrev.totalVisibleMs)
+        } else 0L
+        if (curGain > 0L) return
+
+        val curIsFullCategory = GamePackages.isGameApp(appContext, curFg) || MediaPackages.isKnownMediaApp(curFg)
+        val winnerIsFullCategory = GamePackages.isGameApp(appContext, winner) || MediaPackages.isKnownMediaApp(winner)
+        val shouldSwitch = ledger.isInferred(curFg) ||
+            !isTrackableUserApp(curFg) ||
+            (!curIsFullCategory && winnerIsFullCategory)
+        if (!shouldSwitch) return
+
+        for ((p, sec) in ledger.switchToInferredForeground(winner, now, now, inCall)) {
+            if (sec > 0) db.addUsage(date, p, sec)
+        }
         lastSource = "UsageStats delta"
-        PresenceState.diagLastRecovery = "UsageStats delta (+${bestGainMs / 1000}s) -> $winner"
+        PresenceState.diagLastRecovery = "UsageStats delta tự sửa (+${bestRealGainMs / 1000}s) -> $winner"
     }
 
     /**
-     * PHUC HOI PHIEN KHI MU (0.3.20 -> nang cap 0.3.21):
+     * PHUC HOI PHIEN KHI MU (0.3.20 -> 0.3.21 -> sua loi backfill 0.3.22):
      * Chi goi khi screenUsable = true va ledger chua co phien foreground nao.
      *
      * Lop 1 — LOOKBACK 24H CO VONG DOI MAN HINH: phat lai su kien UsageStats
-     *         vung (now-24h, last] bao gom ca SCREEN_NON_INTERACTIVE /
-     *         KEYGUARD_SHOWN / KEYGUARD_HIDDEN / SCREEN_INTERACTIVE -> khoi phuc
-     *         duoc ca phien dang mo LAN phien vua bi tam dung luc tat man hinh.
-     * Lop 2 — TUONG TAC / CHAM GAN NHAT HOAC APP TAM DUNG DA LUU BEN: neu co
-     *         moc tuong tac/cham <= 60s hoac KEY_SUSPENDED_PKG hop le.
-     * Lop 3 — PROBE UsageStats (INTERVAL_BEST): loc sach system/overlay/launcher,
-     *         uu tien lastTimeVisible / lastTimeUsed moi nhat.
+     *         vung (now-24h, now] (toi now, khong dung o last de thay ca
+     *         SCREEN_NON_INTERACTIVE vua commit sau last) va khoi phuc tu moc now
+     *         (TUYET DOI khong cong bu nguoc khoang ngu/Doze).
+     * Lop 2 — TUONG TAC / CHAM GAN NHAT hop le (loc bo lop phu he thong).
+     * Lop 3 — PROBE UsageStats (INTERVAL_BEST): loc sach system/overlay/launcher.
      */
     private fun recoverIfBlind(
         now: Long,
-        last: Long,
         lastTouchMs: Long,
         lastTouchPkg: String?,
         screenInteractive: Boolean
@@ -354,55 +454,69 @@ class UsageTracker(context: Context) {
         if (now - lastRecoveryAttemptMs < RECOVERY_THROTTLE_MS) return
         lastRecoveryAttemptMs = now
 
-        // Lop 1: lookback replay 24h (gom ca vong doi man hinh + khoa man hinh).
+        // Lop 1: lookback replay 24h (gom ca vong doi man hinh + khoa man hinh toi now).
         runCatching {
-            val replay = SessionLedger(appContext.packageName, ignoredPackages)
-            val lb = usm.queryEvents(now - LOOKBACK_MS, last)
+            val replay = SessionLedger(appContext.packageName, ignoredPackages, transientOverlayPackages)
+            val lb = usm.queryEvents(now - LOOKBACK_MS, now)
             val ev = UsageEvents.Event()
             var kgActive = false
+            var interactiveInReplay = true
             while (lb.hasNextEvent()) {
                 lb.getNextEvent(ev)
                 val pkg = ev.packageName ?: ""
                 val cls = ev.className ?: ""
                 when (ev.eventType) {
                     UsageEvents.Event.ACTIVITY_RESUMED ->
-                        if (pkg.isNotEmpty()) replay.onResumed(pkg, ev.timeStamp, cls)
+                        if (pkg.isNotEmpty() && !isIgnorableEventPackage(pkg)) {
+                            replay.onResumed(pkg, ev.timeStamp, cls)
+                        }
                     UsageEvents.Event.ACTIVITY_PAUSED ->
-                        if (pkg.isNotEmpty()) replay.onPaused(pkg, ev.timeStamp, false, cls)
+                        if (pkg.isNotEmpty() && !isIgnorableEventPackage(pkg)) {
+                            replay.onPaused(pkg, ev.timeStamp, false, cls)
+                        }
+                    UsageEvents.Event.ACTIVITY_STOPPED ->
+                        if (pkg.isNotEmpty() && !isIgnorableEventPackage(pkg)) {
+                            replay.onStopped(pkg, ev.timeStamp, false, cls)
+                        }
                     UsageEvents.Event.USER_INTERACTION ->
-                        replay.onInteraction(ev.timeStamp)
-                    UsageEvents.Event.SCREEN_NON_INTERACTIVE ->
+                        if (pkg.isEmpty() || !isIgnorableEventPackage(pkg)) {
+                            replay.onInteraction(ev.timeStamp)
+                        }
+                    UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
+                        interactiveInReplay = false
                         replay.onScreenOff(ev.timeStamp, false)
+                    }
                     UsageEvents.Event.KEYGUARD_SHOWN -> {
                         kgActive = true
                         replay.onScreenOff(ev.timeStamp, false)
                     }
                     UsageEvents.Event.KEYGUARD_HIDDEN -> {
                         kgActive = false
-                        replay.onScreenUnlocked(ev.timeStamp)
+                        if (interactiveInReplay) replay.onScreenUnlocked(ev.timeStamp)
                     }
-                    UsageEvents.Event.SCREEN_INTERACTIVE ->
+                    UsageEvents.Event.SCREEN_INTERACTIVE -> {
+                        interactiveInReplay = true
                         if (!kgActive) replay.onScreenUnlocked(ev.timeStamp)
+                    }
                     UsageEvents.Event.DEVICE_SHUTDOWN,
                     UsageEvents.Event.DEVICE_STARTUP ->
                         replay.onDeviceBootOrShutdown()
                 }
             }
             val open = replay.openSessionPackages()
-                .filterKeys { it != appContext.packageName && it !in ignoredPackages }
+                .filterKeys { isTrackableUserApp(it) }
             if (open.isNotEmpty()) {
-                val interaction = maxOf(replay.lastInteractionSnapshot(), now)
-                for ((pkg, resumeTs) in open) {
-                    ledger.restoreSession(pkg, resumeTs, maxOf(resumeTs, last), interaction, inferred = true)
-                }
+                val winner = open.maxByOrNull { it.value }!!
+                // Sua 0.3.22: bat dau tinh tu now, TUYET DOI khong cong bu nguoc khoang ngu/Doze.
+                ledger.restoreSession(winner.key, winner.value, now, now, inferred = true)
                 lastSource = "Lookback 24h"
-                PresenceState.diagLastRecovery = "Lookback 24h -> ${open.keys.first()}"
+                PresenceState.diagLastRecovery = "Lookback 24h -> ${winner.key}"
                 return
             }
             // Neu replay ket thuc o trang thai tam dung do tat man hinh nhung hien tai
             // man hinh da bat & mo khoa -> phuc hoi dung app dang treo truoc khi tat.
             val susp = replay.suspendedPackage()
-            if (susp != null && susp != appContext.packageName && susp !in ignoredPackages) {
+            if (susp != null && isTrackableUserApp(susp)) {
                 ledger.restoreSession(susp, now, now, now, inferred = true)
                 lastSource = "Lookback sau tắt màn hình"
                 PresenceState.diagLastRecovery = "Lookback tắt/mở màn hình -> $susp"
@@ -412,12 +526,10 @@ class UsageTracker(context: Context) {
 
         // Lop 2: moc cham/UI gan nhat co kem package hop le.
         val candidatePkg = when {
-            lastTouchPkg != null && lastTouchPkg != appContext.packageName &&
-                lastTouchPkg !in ignoredPackages &&
+            lastTouchPkg != null && isTrackableUserApp(lastTouchPkg) &&
                 lastTouchMs in (now - TOUCH_RECOVERY_WINDOW_MS)..now -> lastTouchPkg
             PresenceState.lastUiInteractionPkg != null &&
-                PresenceState.lastUiInteractionPkg != appContext.packageName &&
-                PresenceState.lastUiInteractionPkg !in ignoredPackages &&
+                isTrackableUserApp(PresenceState.lastUiInteractionPkg!!) &&
                 PresenceState.lastUiInteractionMs in (now - TOUCH_RECOVERY_WINDOW_MS)..now ->
                 PresenceState.lastUiInteractionPkg
             else -> null
@@ -439,8 +551,8 @@ class UsageTracker(context: Context) {
                 .filter {
                     val p = it.packageName
                     val recentTs = maxOf(it.lastTimeUsed, it.lastTimeVisible)
-                    p != appContext.packageName &&
-                        p !in ignoredPackages &&
+                    isTrackableUserApp(p) &&
+                        (it.totalTimeInForeground > 0L || it.totalTimeVisible > 0L) &&
                         recentTs in (now - PROBE_FRESH_MS)..now
                 }
                 .maxByOrNull { maxOf(it.lastTimeUsed, it.lastTimeVisible) } ?: return
@@ -473,16 +585,44 @@ class UsageTracker(context: Context) {
         out
     }.getOrDefault(emptyMap())
 
-    private fun buildIgnoredPackages(): Set<String> {
+    /** Package cua su kien UsageEvents can bo qua (lop phu he thong / khong phai app nguoi dung hay launcher). */
+    private fun isIgnorableEventPackage(pkg: String): Boolean {
+        if (pkg in transientOverlayPackages) return true
+        if (pkg == appContext.packageName || pkg in homeLauncherPackages) return false
+        return !isTrackableUserApp(pkg)
+    }
+
+    /** App nguoi dung hop le de theo doi/phuc hoi (co icon launcher hoac la game/media da biet). */
+    private fun isTrackableUserApp(pkg: String): Boolean {
+        if (pkg.isEmpty() || pkg == appContext.packageName || pkg in ignoredPackages) return false
+        if (GamePackages.isGameApp(appContext, pkg) || MediaPackages.isKnownMediaApp(pkg)) return true
+        synchronized(launchableCache) { launchableCache[pkg]?.let { return it } }
+        val launchable = runCatching {
+            appContext.packageManager.getLaunchIntentForPackage(pkg) != null
+        }.getOrElse { return true }
+        synchronized(launchableCache) { launchableCache[pkg] = launchable }
+        return launchable
+    }
+
+    private fun buildHomeLauncherPackages(): Set<String> {
         val out = mutableSetOf<String>()
-        out.addAll(SessionLedger.DEFAULT_IGNORED_SUSPEND)
-        // Lay launcher mac dinh cua may de khong phuc hoi nham man hinh chinh.
         runCatching {
             val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             val ri = appContext.packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
             val homePkg = ri?.activityInfo?.packageName
             if (!homePkg.isNullOrBlank() && homePkg != "android") out.add(homePkg)
+            val all = appContext.packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            for (info in all) {
+                val p = info.activityInfo?.packageName
+                if (!p.isNullOrBlank() && p != "android") out.add(p)
+            }
         }
+        return out
+    }
+
+    private fun buildTransientOverlayPackages(): Set<String> {
+        val out = mutableSetOf<String>()
+        out.addAll(SessionLedger.TRANSIENT_OVERLAY_PACKAGES)
         // Lay ban phim mac dinh cua may (IME).
         runCatching {
             val ime = Settings.Secure.getString(
@@ -525,12 +665,15 @@ class UsageTracker(context: Context) {
     companion object {
         private const val KEY_LAST_TS = "last_ts"
         private const val KEY_SUSPENDED_PKG = "suspended_pkg"
+        private const val KEY_SCREEN_USABLE = "screen_usable"
         private const val EVENT_OVERLAP_MS = 2_000L
         private const val LOOKBACK_MS = 24L * 60L * 60L * 1000L
         private const val RECOVERY_THROTTLE_MS = 30L * 1000L
         private const val TOUCH_RECOVERY_WINDOW_MS = 60L * 1000L
+        private const val ACCESSIBILITY_FRESH_WINDOW_MS = 10L * 60L * 1000L
         private const val PROBE_WINDOW_MS = 15L * 60L * 1000L
         private const val PROBE_FRESH_MS = 3L * 60L * 1000L
         private const val MAX_DELTA_BACKFILL_MS = 20_000L
+        private const val STATS_OVERRIDE_MIN_GAIN_MS = 5_000L
     }
 }

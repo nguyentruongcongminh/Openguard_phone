@@ -1,17 +1,21 @@
 package vn.openguard.phone.child
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 
 /**
  * Dich vu tro nang kiem 2 nhiem vu:
- * 1) Theo doi cua so foreground & tuong tac UI truc tiep (0.3.21):
+ * 1) Theo doi cua so foreground & tuong tac UI truc tiep (0.3.21 -> 0.3.22):
  *    - TYPE_WINDOW_STATE_CHANGED: ghi nhan package cua so ung dung dang hien
  *      vao PresenceState TRUOC khi kiem tra LockEnforcer.isLocked, giup
  *      UsageTracker nhan dien ngay game full man hinh sau khi mo khoa man hinh
  *      ke ca khi UsageStatsManager khong phat ACTIVITY_RESUMED moi.
+ *    - Loc sach lop phu he thong / sinh trac hoc / Game Booster / Play Services /
+ *      cac package khong co launcher icon de khong ghi de game khi vua mo khoa.
  *    - TYPE_VIEW_CLICKED / SCROLLED / FOCUSED: ghi moc tuong tac UI cho app thuong.
  *    - TYPE_TOUCH_INTERACTION_START / END: van ghi nhan neu may bat Touch Exploration.
  * 2) Giu man hinh chan o tren cung khi dang LOCKED (lop 2, kien truc v0.2 muc 3):
@@ -20,6 +24,7 @@ import android.view.accessibility.AccessibilityEvent
 class BlockAccessibilityService : AccessibilityService() {
 
     private var lastBringUpMs = 0L
+    private val trackableCache = mutableMapOf<String, Boolean>()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -58,9 +63,9 @@ class BlockAccessibilityService : AccessibilityService() {
         val className = event.className?.toString().orEmpty()
         val imePkg = defaultImePackage()
 
-        // 0.3.21: ghi nhan cua so ung dung dang o foreground TRUOC nhanh kiem tra
-        // khoa (loc bo lop phu he thong/ban phim/Toast/Game Booster de khong ghi de
-        // game dang choi).
+        // 0.3.21 -> 0.3.22: ghi nhan cua so ung dung dang o foreground TRUOC nhanh kiem tra
+        // khoa (loc bo lop phu he thong/sinh trac hoc/ban phim/Toast/Game Booster de khong
+        // ghi de game dang choi khi vua mo khoa).
         if (!isTransientOverlay(pkg, className, imePkg)) {
             PresenceState.recordForegroundWindow(pkg, className, nowMs)
         }
@@ -92,7 +97,25 @@ class BlockAccessibilityService : AccessibilityService() {
         if (pkg in SessionLedger.TRANSIENT_OVERLAY_PACKAGES) return true
         if (imePkg != null && pkg == imePkg) return true
         if (className == "android.widget.Toast" || className.contains("PopupWindow")) return true
-        return false
+        // Chinh agent va Launcher luon duoc ghi nhan de nhan biet phu huynh vao app hoac be ve man hinh chinh.
+        if (pkg == packageName || isHomeLauncher(pkg)) return false
+        return !isLaunchableOrKnownApp(pkg)
+    }
+
+    private fun isHomeLauncher(pkg: String): Boolean = runCatching {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val ri = packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        ri?.activityInfo?.packageName == pkg
+    }.getOrDefault(false)
+
+    private fun isLaunchableOrKnownApp(pkg: String): Boolean {
+        if (GamePackages.isGameApp(this, pkg) || MediaPackages.isKnownMediaApp(pkg)) return true
+        synchronized(trackableCache) { trackableCache[pkg]?.let { return it } }
+        val launchable = runCatching {
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        }.getOrElse { return true }
+        synchronized(trackableCache) { trackableCache[pkg] = launchable }
+        return launchable
     }
 
     /** Package cua ban phim mac dinh (vd com.samsung.android.honeyboard). */

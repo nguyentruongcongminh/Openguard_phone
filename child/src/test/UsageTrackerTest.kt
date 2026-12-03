@@ -53,6 +53,9 @@ private class Sim(
     fun pause(pkg: String, tSec: Long, inCall: Boolean = false, className: String = "") =
         record(pkg, ledger.onPaused(pkg, tSec * 1000, inCall, className))
 
+    fun stop(pkg: String, tSec: Long, inCall: Boolean = false, className: String = "") =
+        record(pkg, ledger.onStopped(pkg, tSec * 1000, inCall, className))
+
     fun tick(tSec: Long, inCall: Boolean = false, mediaPkg: String? = null, screenUsable: Boolean = true) {
         for ((pkg, sec) in ledger.onTick(tSec * 1000, inCall, mediaPkg, screenUsable)) record(pkg, sec)
     }
@@ -64,6 +67,8 @@ private class Sim(
     fun screenOff(tSec: Long, inCall: Boolean = false, keepMediaPkg: String? = null) {
         for ((pkg, sec) in ledger.onScreenOff(tSec * 1000, inCall, keepMediaPkg)) record(pkg, sec)
     }
+
+    fun enforceScreenOff(keepMediaPkg: String? = null) = ledger.enforceScreenOff(keepMediaPkg)
 
     fun screenUnlock(tSec: Long): String? = ledger.onScreenUnlocked(tSec * 1000)
 
@@ -78,6 +83,8 @@ private class Sim(
     fun suspended(): String? = ledger.suspendedPackage()
 
     fun foreground(): String? = ledger.currentForegroundPackage()
+
+    fun recentBeforeOff(tSec: Long): String? = ledger.recentForegroundBeforeScreenOff(tSec * 1000)
 
     /** Phuc hoi phien (0.3.20): dung lai phien mo do tu mot ledger tam da replay. */
     fun restore(pkg: String, resumeSec: Long, countedFromSec: Long, interactionSec: Long) {
@@ -584,6 +591,163 @@ fun main() {
         s.tick(120, mediaPkg = A, screenUsable = false) // dang phat nhac tat man hinh (+60)
         s.tick(180, mediaPkg = null, screenUsable = false) // da tat nhac (+0)
         check("0.3.21 media tat man hinh: tinh khi co nhac (120s), dung khi im", total(db, A) == 120L)
+    }
+
+    // === 0.3.22: SUA LOI DEM LIEN TUC KHI TAT MAN HINH & GAME BI TRAN 5P KHI MO KHOA ===
+
+    // 38. SUA LOI ZOMBIE "*": restoreSession chen khoa ao "*", sau do activity that
+    //     resume -> pause PHAI dong duoc phien (ban 0.3.21 de lai "*" khien app
+    //     ket vinh vien trong openSessions, de roi khi tat man hinh trong game bi
+    //     fallback ve media zombie + isMusicActive -> dem toi het gio!).
+    run {
+        val db = newDb(); val em = mutableListOf<Pair<String, Long>>()
+        val s = Sim(db, em)
+        val media = "com.google.android.youtube"
+        s.restore(media, 0, 0, 0)
+        s.resume(media, 10, "com.google.android.youtube.WatchActivity")
+        s.tick(30, mediaPkg = media)
+        s.pause(media, 60, className = "com.google.android.youtube.WatchActivity")
+        check(
+            "0.3.22 sua zombie '*': pause activity that dong sach phien restored",
+            s.foreground() == null && total(db, media) == 60L
+        )
+    }
+
+    // 39. Media cu con sot trong openSessions (vi du bo sot PAUSED), sau do be
+    //     choi game A -> bam nut tat man hinh (PAUSED(A) roi SCREEN_OFF):
+    //     recentForegroundBeforeScreenOff phai la A (khong phai media cu), KHONG giu
+    //     media qua luc tat man hinh, va tick 1 gio luc tat man hinh cong 0 giay!
+    run {
+        val db = newDb(); val em = mutableListOf<Pair<String, Long>>()
+        val s = Sim(db, em)
+        val media = "com.google.android.youtube"
+        s.resume(media, 0, "WatchActivity") // gia lap mat PAUSED cua media
+        s.resume(A, 100, "GameActivity")
+        for (t in 115L..160L step 15L) s.tick(t, mediaPkg = A)
+        s.pause(A, 160, className = "GameActivity")
+        check("0.3.22 truoc tat man hinh: chon game A vua pause thay vi media cu", s.recentBeforeOff(161) == A)
+        // Du caller co truyen nham keepMediaPkg = media, onScreenOff van tu choi giu media cu!
+        s.screenOff(161, keepMediaPkg = media)
+        check("0.3.22 tat man hinh trong game: dong sach phien, luu suspended=A", s.foreground() == null && s.suspended() == A)
+        val mediaBeforeOff = total(db, media)
+        val gameBeforeOff = total(db, A)
+        for (t in 180L..3760L step 60L) s.tick(t, mediaPkg = null, screenUsable = false)
+        check(
+            "0.3.22 tat man hinh 1 gio: khong cong them 1 giay nao cho game lan media",
+            total(db, A) == gameBeforeOff && total(db, media) == mediaBeforeOff
+        )
+    }
+
+    // 40. Luc man hinh dang TAT: game xoay man hinh phat ACTIVITY_RESUMED + launcher/
+    //     SystemUI phat ACTIVITY_RESUMED -> KHONG mo phien trong openSessions, KHONG
+    //     xoa suspended=A, KHONG dem gio luc tat man hinh; mo khoa lai phuc hoi dung A!
+    run {
+        val launcher = "com.sec.android.app.launcher"
+        val db = newDb()
+        val ledger = SessionLedger(OWN, SessionLedger.DEFAULT_IGNORED_SUSPEND + launcher)
+        ledger.onResumed(A, 0, "GameActivity")
+        for ((p, sec) in ledger.onTick(60_000, false, A)) db[p] = (db[p] ?: 0L) + sec
+        db[A] = (db[A] ?: 0L) + ledger.onPaused(A, 60_000, false, "GameActivity")
+        ledger.onScreenOff(61_000, false)
+        // Cac su kien lac xay ra trong luc man hinh dang tat:
+        ledger.onResumed(A, 62_000, "GameActivity")
+        ledger.onResumed(launcher, 63_000, "Launcher")
+        ledger.onResumed("com.android.systemui", 64_000, "Keyguard")
+        ledger.onResumed("com.samsung.android.app.aodservice", 65_000, "AOD")
+        check(
+            "0.3.22 su kien lac luc tat man hinh: openSessions van rong & giu suspended=A",
+            ledger.currentForegroundPackage() == null && ledger.suspendedPackage() == A
+        )
+        for (t in 120L..3660L step 60L) {
+            for ((p, sec) in ledger.onTick(t * 1000, false, null, screenUsableNow = false)) {
+                db[p] = (db[p] ?: 0L) + sec
+            }
+        }
+        check("0.3.22 sau 1 gio tat man hinh co su kien lac: tong van dung 60s", total(db, A) == 60L)
+        val woken = ledger.onScreenUnlocked(3_660_000)
+        check("0.3.22 mo khoa sau su kien lac: van phuc hoi dung game A (khong ra launcher/systemui)", woken == A && ledger.currentForegroundPackage() == A)
+        for (t in 3675L..4260L step 15L) {
+            for ((p, sec) in ledger.onTick(t * 1000, false, A, screenUsableNow = true)) {
+                db[p] = (db[p] ?: 0L) + sec
+            }
+        }
+        check("0.3.22 choi tiep 10 phut sau mo khoa: tinh du 660s (khong bi tran 5p)", total(db, A) == 660L)
+    }
+
+    // 41. TAI HIEN LOI 2: mo khoa vao game full man hinh -> Game Booster / SystemUI /
+    //     sinh trac hoc / Play Services chen vao onResumed & switchToInferredForeground
+    //     -> KHONG duoc chiem currentForegroundPackage() (ban 0.3.21 de overlay chiem
+    //     fg -> bao "App thuong (tran idle 5p)" va dung sau 5 phut!).
+    run {
+        val db = newDb(); val em = mutableListOf<Pair<String, Long>>()
+        val s = Sim(db, em)
+        s.resume(A, 0, "GameActivity")
+        s.tick(60, mediaPkg = A)
+        s.pause(A, 60, className = "GameActivity")
+        s.screenOff(61)
+        val woken = s.screenUnlock(1000)
+        check("0.3.22 mo khoa: phuc hoi game A", woken == A && s.foreground() == A)
+        // Loai overlay hay chen ngay luc mo khoa vao game:
+        s.resume("com.android.systemui", 1001)
+        s.resume("com.samsung.android.game.gametools", 1002)
+        s.resume("com.samsung.android.biometrics.app.setting", 1003)
+        s.resume("com.google.android.gms", 1004)
+        s.switchWindow("com.samsung.android.biometrics.app.setting", 1005, 1005)
+        s.switchWindow("com.samsung.android.game.gametools", 1006, 1006)
+        check(
+            "0.3.22 overlay luc mo khoa KHONG chiem foreground cua game A",
+            s.foreground() == A
+        )
+        for (t in 1015L..1900L step 15L) s.tick(t, mediaPkg = A)
+        check(
+            "0.3.22 choi lien tuc 15 phut sau mo khoa co overlay: dem du 960s (khong dung o 5p)",
+            total(db, A) == 960L && total(db, "com.android.systemui") == 0L &&
+                total(db, "com.samsung.android.game.gametools") == 0L
+        )
+    }
+
+    // 42. Keo Quick Settings (SystemUI) tat Wi-Fi truoc khi bam nut tat man hinh:
+    //     ACTIVITY_PAUSED(SystemUI) KHONG duoc ghi de lastPausedPkg=A.
+    run {
+        val db = newDb(); val em = mutableListOf<Pair<String, Long>>()
+        val s = Sim(db, em)
+        s.resume(A, 0, "GameActivity")
+        s.tick(50, mediaPkg = A)
+        s.resume("com.android.systemui", 55) // keo thanh tat Wi-Fi
+        s.pause(A, 60, className = "GameActivity")
+        s.pause("com.android.systemui", 60)
+        s.screenOff(61)
+        check("0.3.22 keo Quick Settings tat Wi-Fi roi tat man hinh: van luu suspended=A", s.suspended() == A)
+        val woken = s.screenUnlock(500)
+        check("0.3.22 mo khoa lai sau tat Wi-Fi: phuc hoi dung game A", woken == A && s.foreground() == A)
+    }
+
+    // 43. ACTIVITY_STOPPED bat truong hop mat ACTIVITY_PAUSED nhung khong dong nham
+    //     khi con activity khac dang mo trong cung package.
+    run {
+        val db = newDb(); val em = mutableListOf<Pair<String, Long>>()
+        val s = Sim(db, em)
+        s.resume(A, 0, "Splash")
+        s.resume(A, 5, "MainGame")
+        s.pause(A, 6, className = "Splash")
+        s.stop(A, 7, className = "Splash") // da pause roi -> khong anh huong MainGame
+        check("0.3.22 onStopped Splash cu khong dong MainGame", s.foreground() == A)
+        s.tick(30, mediaPkg = A)
+        s.stop(A, 40, className = "MainGame") // gia lap mat PAUSED -> stop dong sach
+        check("0.3.22 onStopped MainGame dong phien khi mat PAUSED (40s)", s.foreground() == null && total(db, A) == 40L)
+    }
+
+    // 44. enforceScreenOff xoa sach phien lac luc tat man hinh ma khong cong giay nao.
+    run {
+        val db = newDb(); val em = mutableListOf<Pair<String, Long>>()
+        val s = Sim(db, em)
+        s.resume(A, 0)
+        s.tick(30, mediaPkg = A)
+        s.screenOff(30)
+        s.enforceScreenOff(null)
+        s.interact(600) // tuong tac lac luc man hinh tat -> bo qua
+        s.tick(1200, mediaPkg = null, screenUsable = false)
+        check("0.3.22 enforceScreenOff + interact luc tat man hinh: tong dung 30s", total(db, A) == 30L && s.foreground() == null)
     }
 
     println("TONG: ${pass + fail} case, PASS=$pass, FAIL=$fail")

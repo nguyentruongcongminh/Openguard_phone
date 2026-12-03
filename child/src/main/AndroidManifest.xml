@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Chi khai bao dung 7 quyen duoc duyet trong kien truc v0.2 muc 6.
+         TUYET DOI khong them quyen vi tri / tin nhan / danh ba / micro / camera / bo nho. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- 0.3.18: package visibility Android 11+. Khong khai bao nay,
+         getApplicationInfo(game) nem NameNotFoundException voi game
+         khong-visible -> nhan dien game chet tren may that du test JVM
+         PASS (loi Aniimo 2026-11-28). Khai <queries> theo intent
+         MAIN+LAUNCHER lam moi app co icon launcher (moi game be choi)
+         tro nen visible; day KHONG phai permission moi, van giu nguyen
+         7 quyen da duyet o kien truc v0.2. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:name=".OgApplication"
+        android:label="OpenGuard Phone (Bé)"
+        android:icon="@android:drawable/ic_lock_idle_alarm"
+        android:roundIcon="@android:drawable/ic_lock_idle_alarm"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Module 2: man hinh chan toan man hinh khi dang khoa. -->
+        <activity
+            android:name=".BlockActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
+        <receiver
+            android:name=".AdminReceiver"
+            android:permission="android.permission.BIND_DEVICE_ADMIN"
+            android:exported="true">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Module 1: chua khai bao foregroundServiceType.
+             May dich la Android 11/12 (Note 10+) nen khong bi rang buoc FGS type cua Android 14;
+             khi nang target len Android 14+ se phai khai bao type + quyen tuong ung (viec cua module sau). -->
+        <service
+            android:name=".AgentService"
+            android:exported="false" />
+
+        <service
+            android:name=".BlockAccessibilityService"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
+
+    </application>
+</manifest>
